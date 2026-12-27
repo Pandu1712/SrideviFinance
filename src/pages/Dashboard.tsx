@@ -7,9 +7,9 @@ import {
   Users, IndianRupee, FileText, TrendingUp, Search, MapPin, ArrowRight, AlertCircle, Calendar,
   ArrowRightLeft, Banknote, Calculator, Scale, Info, Map as MapIcon, Database
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { db } from "@/lib/firebase";
-import { collection, getDocs, query, where, orderBy, limit, DocumentData, onSnapshot } from "firebase/firestore";
+import { collection, getDocs, getDocsFromServer, query, where, onSnapshot } from "firebase/firestore";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import { XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from "recharts";
@@ -18,6 +18,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CustomDatePicker } from "@/components/ui/CustomDatePicker";
 import DailyReconciliation from "@/components/DailyReconciliation";
+import {
+  DashboardHistory, isCollection, isHistoryFresh, loadHistory, newCutoff, postingTotal, saveHistory, sixMonthsAgo, sumByDay
+} from "@/lib/dashboardHistory";
 
 const StatCard = ({ title, value, icon, color, trend, index }: { title: string; value: string | number; icon: React.ReactNode; color: string; trend?: string; index: number }) => (
   <motion.div
@@ -63,7 +66,11 @@ const Dashboard = () => {
       viewReconciliationFor: "Viewing reconciliation for:",
       personnelForce: "Personnel Force",
       activePortfolio: "Active Portfolio",
-      globalRecovery: "Global Recovery"
+      globalRecovery: "Global Recovery",
+      historyLoading: "Loading older totals...",
+      historyFailed: "Older totals could not be updated. The total may be incomplete.",
+      historyAsOf: "Older days updated:",
+      refresh: "Refresh"
     },
     te: {
       portfolioRegistry: "ఖాతాల సంఖ్య",
@@ -82,7 +89,11 @@ const Dashboard = () => {
       viewReconciliationFor: "రికాన్సిలియేషన్ వీక్షణ:",
       personnelForce: "సిబ్బంది సంఖ్య (Staff)",
       activePortfolio: "యాక్టివ్ పోర్ట్‌ఫోలియో",
-      globalRecovery: "మొత్తం వసూలు (Global)"
+      globalRecovery: "మొత్తం వసూలు (Global)",
+      historyLoading: "పాత మొత్తాలు లోడ్ అవుతున్నాయి...",
+      historyFailed: "పాత మొత్తాలు అప్‌డేట్ కాలేదు. మొత్తం పూర్తిగా ఉండకపోవచ్చు.",
+      historyAsOf: "పాత రోజుల అప్‌డేట్:",
+      refresh: "రిఫ్రెష్"
     }
   };
   const tLocal = (key) => {
@@ -92,8 +103,6 @@ const Dashboard = () => {
 
   const { userData } = useAuth();
   const { selectedLineId, setSelectedLineId, lines } = useLine();
-  const [logs, setLogs] = useState<DocumentData[]>([]);
-  const [loading, setLoading] = useState(true);
   const [todayCollectionsByLine, setTodayCollectionsByLine] = useState<Record<string, number>>({});
   const [accountCountsByLine, setAccountCountsByLine] = useState<Record<string, number>>({});
   const [activeTabLineId, setActiveTabLineId] = useState<string | null>(null);
@@ -122,8 +131,6 @@ const Dashboard = () => {
     if (!userData) return;
 
     let unsubscribeAccounts: (() => void) | null = null;
-    let unsubscribePostings: (() => void) | null = null;
-    let unsubscribeLogs: (() => void) | null = null;
     let unsubscribeAgents: (() => void) | null = null;
     let unsubscribeAdmins: (() => void) | null = null;
 
@@ -131,96 +138,11 @@ const Dashboard = () => {
     const startOfMonth = new Date(dateObj.getFullYear(), dateObj.getMonth(), 1).toISOString().split("T")[0];
     const startOfYear = new Date(dateObj.getFullYear(), 0, 1).toISOString().split("T")[0];
 
-    const fetchAdmins = async () => {
-      const q = query(collection(db, "users"), where("role", "in", ["admin", "super_admin"]));
-      const snap = await getDocs(q);
-      return new Set(snap.docs.map(d => d.id));
-    };
-
-    const setupListeners = async () => {
-      setLoading(true);
+    const setupListeners = () => {
       const activeLineId = selectedLineId;
-      const todayStr = currentDate;
-      
-      const adminIdsSet = await fetchAdmins();
-
-      // 1. GLOBAL POSTINGS (Bounded for performance)
-      const sixMonthsAgo = new Date();
-      sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-      const sixMonthsAgoStr = sixMonthsAgo.toISOString().split('T')[0];
-
-      let postRef: any = collection(db, "postings");
-      if (activeLineId) {
-        postRef = query(postRef, where("lineId", "==", activeLineId), where("date", ">=", sixMonthsAgoStr));
-      } else {
-        postRef = query(postRef, where("date", ">=", sixMonthsAgoStr));
-      }
-
-      unsubscribePostings = onSnapshot(postRef, (snapshot) => {
-        let totalCol = 0; let agCol = 0; let adCol = 0;
-        let chartCol: any = {};
-        const todayColByLine: Record<string, number> = {};
-
-        snapshot.forEach(d => {
-          const data = d.data();
-          const amt = data.amount || 0;
-          const pAmt = data.penaltyAmount || 0;
-          const eAmt = data.extraAmount || 0;
-          const itemTotal = amt + pAmt + eAmt;
-
-          const isMatch = timeFilter === "all" || (timeFilter === "month" && data.date >= startOfMonth) || (timeFilter === "year" && data.date >= startOfYear);
-          if (isMatch) totalCol += itemTotal;
-
-          if (data.date === todayStr) {
-            if (data.status === "collection" || data.status === "extra_collection") {
-               if (data.collectedByRole === 'super_admin' || data.collectedByRole === 'admin') adCol += itemTotal;
-               else if (data.collectedByRole === 'agent') agCol += itemTotal;
-               else {
-                 if (adminIdsSet.has(data.collectedById)) adCol += itemTotal;
-                 else agCol += itemTotal;
-               }
-
-               if (data.lineId) {
-                 todayColByLine[data.lineId] = (todayColByLine[data.lineId] || 0) + itemTotal;
-               }
-            }
-          }
-          
-          const monthKey = data.date?.substring(0, 7) || "Unknown";
-          chartCol[monthKey] = (chartCol[monthKey] || 0) + itemTotal;
-        });
-
-        // Use a separate sorted list for the recent stream, limited to 100 items
-        const recent = snapshot.docs
-          .map(d => ({ id: d.id, ...d.data() as any }))
-          .sort((a, b) => (b.createdAt || b.date || "").localeCompare(a.createdAt || a.date || ""))
-          .slice(0, 100);
-        
-        setRecentPostings(recent);
-        setTodayCollectionsByLine(todayColByLine);
-        
-        if (userData.role === 'super_admin') {
-          const allKeys = Array.from(new Set([...Object.keys(chartCol)]));
-          const formatted = allKeys.sort().slice(-12).map(k => ({ date: k, collected: chartCol[k] || 0 }));
-          setChartData(formatted);
-          setStats(prev => ({ ...prev, totalCollection: totalCol }));
-        } else if (userData.role === 'agent') {
-          setStats(prev => ({ ...prev, todayCollection: agCol }));
-        } else {
-          setStats(prev => ({ ...prev, dailyCollection: totalCol }));
-        }
-        setLoading(false);
-      }, (err) => {
-        console.error("Dashboard postings fail:", err);
-        setLoading(false);
-      });
 
       // 2. ROLE-SPECIFIC LISTENERS
       if (userData.role === "super_admin") {
-        unsubscribeLogs = onSnapshot(query(collection(db, "audit_logs"), orderBy("timestamp", "desc"), limit(50)), (snapshot) => {
-           setLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() as any })));
-        });
-
         let accountsRef: any = collection(db, "accounts");
         if (activeLineId) accountsRef = query(accountsRef, where("lineId", "==", activeLineId));
 
@@ -302,12 +224,147 @@ const Dashboard = () => {
     setupListeners();
     return () => {
       if (unsubscribeAccounts) unsubscribeAccounts();
-      if (unsubscribePostings) unsubscribePostings();
-      if (unsubscribeLogs) unsubscribeLogs();
       if (unsubscribeAgents) unsubscribeAgents();
       if (unsubscribeAdmins) unsubscribeAdmins();
     };
   }, [userData, timeFilter, selectedLineId, currentDate]);
+
+  // Six-month totals are only shown to office roles with a line open. Every other
+  // view needs just the selected day.
+  const needsHistory = !!userData && userData.role !== "agent" && !!selectedLineId;
+
+  const [history, setHistory] = useState<DashboardHistory | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const handledRefresh = useRef(0);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const [livePostings, setLivePostings] = useState<{ key: string; list: any[] }>({ key: "", list: [] });
+  const [streamPostings, setStreamPostings] = useState<{ key: string; list: any[] }>({ key: "", list: [] });
+  const [adminIds, setAdminIds] = useState<Set<string>>(new Set());
+
+  // Older days: read once a week per line (or on Refresh), then kept as day totals.
+  useEffect(() => {
+    setHistoryError(false);
+    setHistoryLoading(false);
+    if (!needsHistory || !userData || !selectedLineId) {
+      setHistory(null);
+      return;
+    }
+    const saved = loadHistory(userData.uid, selectedLineId);
+    // Until older days are loaded, start with an empty history so recent days still show.
+    setHistory(saved || { cutoff: newCutoff(), savedAt: 0, days: {} });
+    const refreshAsked = historyRefresh !== handledRefresh.current;
+    handledRefresh.current = historyRefresh;
+    if (saved && isHistoryFresh(saved) && !refreshAsked) return;
+
+    let cancelled = false;
+    const cutoff = newCutoff();
+    setHistoryLoading(true);
+    getDocsFromServer(query(
+      collection(db, "postings"),
+      where("lineId", "==", selectedLineId),
+      where("date", ">=", sixMonthsAgo()),
+      where("date", "<", cutoff)
+    )).then(snap => {
+      const next = { cutoff, savedAt: Date.now(), days: sumByDay(snap.docs.map(d => d.data())) };
+      saveHistory(userData.uid, selectedLineId, next);
+      if (!cancelled) setHistory(next);
+    }).catch(err => {
+      console.error("Dashboard history fail:", err);
+      if (!cancelled) setHistoryError(true);
+    }).finally(() => {
+      if (!cancelled) setHistoryLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [needsHistory, userData, selectedLineId, historyRefresh]);
+
+  // Recent days, live.
+  const historyCutoff = needsHistory ? history?.cutoff : undefined;
+  const liveKey = `${selectedLineId || "all"}|${needsHistory ? `from:${historyCutoff}` : currentDate}`;
+  useEffect(() => {
+    if (!userData || (needsHistory && !historyCutoff)) return;
+    const filters = [
+      ...(selectedLineId ? [where("lineId", "==", selectedLineId)] : []),
+      needsHistory ? where("date", ">=", historyCutoff) : where("date", "==", currentDate),
+    ];
+    return onSnapshot(query(collection(db, "postings"), ...filters), snap => {
+      setLivePostings({ key: liveKey, list: snap.docs.map(d => ({ id: d.id, ...d.data() as any })) });
+    }, err => console.error("Dashboard postings fail:", err));
+  }, [userData, selectedLineId, needsHistory, historyCutoff, needsHistory ? "" : currentDate]);
+
+  // The stream needs its own query only for a day the live query does not cover.
+  const streamIsLive = needsHistory ? !!historyCutoff && streamDate >= historyCutoff : streamDate === currentDate;
+  const streamKey = `${selectedLineId}|${streamDate}`;
+  useEffect(() => {
+    if (!userData || !selectedLineId || streamIsLive) return;
+    return onSnapshot(query(
+      collection(db, "postings"),
+      where("lineId", "==", selectedLineId),
+      where("date", "==", streamDate)
+    ), snap => {
+      setStreamPostings({ key: streamKey, list: snap.docs.map(d => ({ id: d.id, ...d.data() as any })) });
+    }, err => console.error("Dashboard stream fail:", err));
+  }, [userData, selectedLineId, streamDate, streamIsLive]);
+
+  // Only agents' figures depend on who is an admin (old postings lack a role).
+  useEffect(() => {
+    if (userData?.role !== "agent") return;
+    getDocs(query(collection(db, "users"), where("role", "in", ["admin", "super_admin"])))
+      .then(snap => setAdminIds(new Set(snap.docs.map(d => d.id))))
+      .catch(err => console.error("Dashboard admins fail:", err));
+  }, [userData]);
+
+  // Work out the figures from the day totals and the live postings.
+  useEffect(() => {
+    if (!userData) return;
+    // Ignore postings that belong to the previously selected line or date.
+    const live = livePostings.key === liveKey ? livePostings.list : [];
+
+    const todayColByLine: Record<string, number> = {};
+    let agentToday = 0;
+    live.forEach(p => {
+      if (p.date !== currentDate || !isCollection(p)) return;
+      const total = postingTotal(p);
+      if (p.lineId) todayColByLine[p.lineId] = (todayColByLine[p.lineId] || 0) + total;
+      const byAdmin = p.collectedByRole === "super_admin" || p.collectedByRole === "admin" ||
+        (p.collectedByRole !== "agent" && adminIds.has(p.collectedById));
+      if (!byAdmin) agentToday += total;
+    });
+    setTodayCollectionsByLine(todayColByLine);
+
+    const stream = streamIsLive ? live : (streamPostings.key === streamKey ? streamPostings.list : []);
+    setRecentPostings(stream
+      .filter(p => p.date === streamDate)
+      .sort((a, b) => (b.createdAt || b.date || "").localeCompare(a.createdAt || a.date || "")));
+
+    if (userData.role === "agent") {
+      setStats(prev => ({ ...prev, todayCollection: agentToday }));
+      return;
+    }
+    if (!needsHistory) return;
+
+    const dateObj = new Date(currentDate);
+    const startOfMonth = new Date(dateObj.getFullYear(), dateObj.getMonth(), 1).toISOString().split("T")[0];
+    const startOfYear = new Date(dateObj.getFullYear(), 0, 1).toISOString().split("T")[0];
+    const from = sixMonthsAgo();
+    const days = { ...(history?.days || {}), ...sumByDay(live) };
+    let totalCol = 0;
+    const byMonth: Record<string, number> = {};
+    Object.entries(days).forEach(([date, [total]]) => {
+      if (date < from) return;
+      if (timeFilter === "all" || (timeFilter === "month" && date >= startOfMonth) || (timeFilter === "year" && date >= startOfYear)) {
+        totalCol += total;
+      }
+      const month = date.substring(0, 7);
+      byMonth[month] = (byMonth[month] || 0) + total;
+    });
+    if (userData.role === "super_admin") {
+      setChartData(Object.keys(byMonth).sort().slice(-12).map(k => ({ date: k, collected: byMonth[k] })));
+      setStats(prev => ({ ...prev, totalCollection: totalCol }));
+    } else {
+      setStats(prev => ({ ...prev, dailyCollection: totalCol }));
+    }
+  }, [userData, livePostings, streamPostings, history, adminIds, needsHistory, liveKey, streamKey, streamIsLive, currentDate, streamDate, timeFilter]);
 
   const activeLine = lines.find(l => l.id === selectedLineId);
   const activeLineName = activeLine?.name || "Sridevi Finance";
@@ -398,6 +455,27 @@ const Dashboard = () => {
                         <TrendingUp className="h-6 w-6 text-accent" />
                         {tLocal("recoveryAnalytics")}
                       </CardTitle>
+                      {needsHistory && (
+                        <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400">
+                          <span className={historyError ? "text-rose-600" : ""}>
+                            {historyLoading
+                              ? tLocal("historyLoading")
+                              : historyError
+                                ? tLocal("historyFailed")
+                                : history?.savedAt
+                                  ? `${tLocal("historyAsOf")} ${new Date(history.savedAt).toLocaleString("en-IN")}`
+                                  : ""}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={historyLoading}
+                            onClick={() => setHistoryRefresh(n => n + 1)}
+                            className="underline text-slate-600 disabled:opacity-50"
+                          >
+                            {tLocal("refresh")}
+                          </button>
+                        </div>
+                      )}
                     </CardHeader>
                     <CardContent>
                       <div className="h-[350px] w-full">

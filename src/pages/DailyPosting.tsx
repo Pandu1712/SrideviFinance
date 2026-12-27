@@ -212,6 +212,7 @@ const DailyPosting = () => {
     
     const q = query(
       collection(db, "postings"), 
+      where("lineId", "==", selectedLineId),
       where("date", "==", form.date)
     );
 
@@ -398,7 +399,8 @@ const DailyPosting = () => {
         try {
           const plQuery = query(
             collection(db, "postings"),
-            where("accountId", "==", accountInfo.id)
+            where("accountId", "==", accountInfo.id),
+            where("payMode", "==", "pay_later")
           );
           const plSnap = await getDocs(plQuery);
           plSnapDocs = plSnap.docs.filter(d => d.data().payMode === 'pay_later');

@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useLine } from "@/contexts/LineContext";
 import { db } from "@/lib/firebase";
-import { collection, getDocs, query, where, doc, updateDoc, runTransaction, DocumentData, orderBy } from "firebase/firestore";
+import { collection, getDocs, getCountFromServer, query, where, doc, updateDoc, runTransaction, DocumentData, orderBy } from "firebase/firestore";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -52,9 +52,8 @@ const PostingVerification = () => {
         collection(db, "postings"),
         where("verified", "==", false)
       );
-      const otherSnap = await getDocs(otherQ);
-      const otherTotal = otherSnap.docs.filter(d => d.data().lineId !== selectedLineId).length;
-      setOtherLinesCount(otherTotal);
+      const allPending = await getCountFromServer(otherQ);
+      setOtherLinesCount(Math.max(0, allPending.data().count - list.length));
     } catch (err) {
       console.error("Fetch pending fail:", err);
       toast.error("Failed to load pending collections");
